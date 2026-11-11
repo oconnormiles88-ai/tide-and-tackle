@@ -1,92 +1,215 @@
 # app.py
-# Tide & Tackle: pick a spot, a day, and a fish, and get tides, conditions, and what to use
+# Tide & Tackle: enter where you're fishing from, pick a nearby spot,
+# then get the tides, conditions, and what to use
 import datetime as dt
 
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
 from conditions import (build_tide_curve, fishing_score, get_marine, get_tide_extremes,
                         get_weather, moon_phase, wind_direction)
 from fishing_data import MONTH_NAMES, REGULATION_LINKS, SPECIES, SPOTS
+from location import distance_miles, find_location, get_tide_stations, nearest_station
 
 st.set_page_config(page_title="Tide & Tackle", page_icon="🎣", layout="wide")
 
-st.title("🎣 Tide & Tackle")
-st.write("Plan a saltwater fishing trip on Long Island or in Connecticut. Pick a spot, a day, and the fish "
-         "you're after in the sidebar. The app pulls the tides and weather, scores the conditions, and "
-         "tells you what to throw.")
+# session_state remembers which screen the user is on between clicks
+for key in ["home", "matches", "spot"]:
+    st.session_state.setdefault(key, None)
 
-# ---------- sidebar inputs ----------
-st.sidebar.header("Plan Your Trip")
-spot_name = st.sidebar.selectbox("Fishing spot", list(SPOTS))
-today = dt.date.today()
-day = st.sidebar.date_input("Day", value=today, min_value=today, max_value=today + dt.timedelta(days=6),
-                            help="Forecasts go out 7 days")
-in_season_only = st.sidebar.checkbox("Only show fish that are around this month", value=True)
 
-species_options = [name for name, info in SPECIES.items() if day.month in info["months"] or not in_season_only]
-if not species_options:
-    st.sidebar.info("Not much is around this month, so showing every species.")
-    species_options = list(SPECIES)
-target = st.sidebar.selectbox("Target species", species_options)
+# ---------- button actions ----------
+def set_home(place):
+    st.session_state["home"] = place
+    st.session_state["matches"] = None
 
-spot = SPOTS[spot_name]
-fish = SPECIES[target]
-st.caption(f"📍 **{spot_name}:** {spot['about']}")
 
-# ---------- pull the data ----------
-try:
-    tides = get_tide_extremes(spot["station"], day)
-    tide_curve = build_tide_curve(tides, day)
-    todays_tides = tides[tides["time"].dt.date == day]
-except Exception:
-    tides = None
-    st.warning("Couldn't load tide data from NOAA right now. Try again in a minute.")
+def change_location():
+    st.session_state["home"] = None
+    st.session_state["spot"] = None
 
-try:
-    hourly, sunrise, sunset = get_weather(spot["lat"], spot["lon"], day)
-    daylight = hourly[(hourly["time"] >= sunrise) & (hourly["time"] <= sunset)]
-except Exception:
-    hourly = None
-    st.warning("Couldn't load the weather forecast right now. Try again in a minute.")
 
-try:
-    water_temp, waves = get_marine(spot["lat"], spot["lon"], day)
-except Exception:
-    water_temp, waves = None, None
+def pick_spot(name):
+    st.session_state["spot"] = name
 
-moon_name, moon_light = moon_phase(day)
 
-tab_conditions, tab_tackle, tab_season = st.tabs(["🌊 Conditions", "🪝 Tackle Guide", "📅 Season Calendar"])
+def back_to_spots():
+    st.session_state["spot"] = None
 
-# ---------- conditions tab ----------
-with tab_conditions:
+
+def short_time(timestamp):
+    # 06:05 AM -> 6:05 AM
+    return timestamp.strftime("%I:%M %p").lstrip("0")
+
+
+# ---------- screen 1: welcome ----------
+def show_welcome():
+    st.title("🎣 Tide & Tackle")
+    st.subheader("Find the best saltwater fishing near you")
+    st.write("Tell us where you're fishing from and we'll show the closest spots on Long Island and in "
+             "Connecticut. Pick one to get the tides, weather, a go/no-go score, and exactly what to throw.")
+
+    with st.form("search"):
+        query = st.text_input("Where are you fishing from?", placeholder="Town or ZIP code, like Amityville or 11701")
+        submitted = st.form_submit_button("Find spots 🎣")
+
+    if submitted:
+        query = query.strip()
+        if len(query) < 2:
+            st.error("Type a town or ZIP code first.")
+            return
+        try:
+            matches = find_location(query)
+        except Exception:
+            st.error("Couldn't look up that location right now. Try again in a minute.")
+            return
+        if not matches:
+            st.error(f"Couldn't find '{query}'. Try a nearby town or a ZIP code.")
+        elif len(matches) == 1:
+            set_home(matches[0])
+            st.rerun()
+        else:
+            st.session_state["matches"] = matches
+
+    # if a name matches more than one place (like Fairfield), let them pick the right one
+    matches = st.session_state["matches"]
+    if matches:
+        choice = st.selectbox("We found a few places with that name. Which one?", range(len(matches)),
+                              format_func=lambda i: matches[i]["label"])
+        st.button("Use this location", on_click=set_home, args=(matches[choice],))
+
+
+# ---------- screen 2: spots near you ----------
+def show_spot_list():
+    home = st.session_state["home"]
+    st.title("🎣 Tide & Tackle")
+    top_left, top_right = st.columns([4, 1])
+    top_left.subheader(f"Spots near {home['label']}")
+    top_right.button("📍 Change location", on_click=change_location)
+
+    max_miles = st.slider("How far are you willing to drive? (miles)", 5, 100, 30, step=5)
+
+    # measure the distance from the user to every spot, closest first
+    ranked = []
+    for name, spot in SPOTS.items():
+        miles = distance_miles(home["lat"], home["lon"], spot["lat"], spot["lon"])
+        ranked.append({"name": name, "miles": miles, **spot})
+    ranked.sort(key=lambda s: s["miles"])
+
+    nearby = [s for s in ranked if s["miles"] <= max_miles]
+    if not nearby:
+        st.info(f"No spots within {max_miles} miles, so here are the 3 closest.")
+        nearby = ranked[:3]
+
+    # map with you in red and the spots in blue
+    map_points = [{"lat": home["lat"], "lon": home["lon"], "color": "#e63946", "size": 400}]
+    map_points += [{"lat": s["lat"], "lon": s["lon"], "color": "#1d70b8", "size": 250} for s in nearby]
+    st.map(pd.DataFrame(map_points), latitude="lat", longitude="lon", color="color", size="size")
+    st.caption("🔴 You  🔵 Fishing spots. Distances are straight-line miles, not driving distance.")
+
+    for rank, spot in enumerate(nearby, start=1):
+        with st.container(border=True):
+            info_col, button_col = st.columns([4, 1])
+            info_col.markdown(f"**{rank}. {spot['name']}** ({spot['state']}) · **{spot['miles']:.1f} mi**")
+            info_col.caption(spot["about"])
+            button_col.button("Fish here →", key=f"pick_{spot['name']}", on_click=pick_spot, args=(spot["name"],))
+
+
+# ---------- screen 3: everything about the spot ----------
+def load_tides(spot, day):
+    # use the closest NOAA tide station, and fall back to the main station if that doesn't work
+    try:
+        station = nearest_station(spot["lat"], spot["lon"], get_tide_stations())
+    except Exception:
+        station = None
+
+    if station:
+        try:
+            return get_tide_extremes(station["id"], day), f"{station['name']} ({station['miles']:.1f} mi from the spot)"
+        except Exception:
+            pass
+    return get_tide_extremes(spot["station"], day), f"NOAA station {spot['station']}"
+
+
+def show_spot_details():
+    home = st.session_state["home"]
+    spot_name = st.session_state["spot"]
+    spot = SPOTS[spot_name]
+    miles_away = distance_miles(home["lat"], home["lon"], spot["lat"], spot["lon"])
+
+    st.button("← Back to spots", on_click=back_to_spots)
+    st.title(f"🎣 {spot_name}")
+    st.caption(f"📍 {miles_away:.1f} miles from {home['label']} · {spot['about']}")
+
+    # sidebar inputs for the trip
+    st.sidebar.header("Plan Your Trip")
+    today = dt.date.today()
+    day = st.sidebar.date_input("Day", value=today, min_value=today, max_value=today + dt.timedelta(days=6),
+                                help="Forecasts go out 7 days")
+    in_season_only = st.sidebar.checkbox("Only show fish that are around this month", value=True)
+    species_options = [name for name, info in SPECIES.items() if day.month in info["months"] or not in_season_only]
+    if not species_options:
+        st.sidebar.info("Not much is around this month, so showing every species.")
+        species_options = list(SPECIES)
+    target = st.sidebar.selectbox("Target species", species_options)
+
+    tab_conditions, tab_tackle, tab_season = st.tabs(["🌊 Conditions", "🪝 Tackle Guide", "📅 Season Calendar"])
+    with tab_conditions:
+        show_conditions(spot, day)
+    with tab_tackle:
+        show_tackle(target, day, spot)
+    with tab_season:
+        show_season_calendar()
+
+
+def show_conditions(spot, day):
+    try:
+        tides, station_label = load_tides(spot, day)
+        tide_curve = build_tide_curve(tides, day)
+        todays_tides = tides[tides["time"].dt.date == day]
+    except Exception:
+        tides = None
+        st.warning("Couldn't load tide data from NOAA right now. Try again in a minute.")
+
+    try:
+        hourly, sunrise, sunset = get_weather(spot["lat"], spot["lon"], day)
+        daylight = hourly[(hourly["time"] >= sunrise) & (hourly["time"] <= sunset)]
+    except Exception:
+        hourly = None
+        st.warning("Couldn't load the weather forecast right now. Try again in a minute.")
+
+    try:
+        water_temp, waves = get_marine(spot["lat"], spot["lon"], day)
+    except Exception:
+        water_temp, waves = None, None
+
+    moon_name, moon_light = moon_phase(day)
+
     if hourly is not None:
-        tide_changes = list(todays_tides["time"]) if tides is not None else None
         score, verdict, reasons = fishing_score(
             daylight_wind=daylight["wind_speed_10m"].mean(),
             max_gust=daylight["wind_gusts_10m"].max(),
             rain_chance=daylight["precipitation_probability"].max(),
             moon_name=moon_name,
-            tide_changes=tide_changes,
+            tide_changes=list(todays_tides["time"]) if tides is not None else None,
             sunrise=sunrise,
             sunset=sunset,
         )
-
         st.subheader(f"Should I go? {verdict} ({score}/100)")
         for reason in reasons:
             st.write(reason)
 
-        noon_wind = hourly.iloc[12]
+        midday = hourly.iloc[12]
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Air temp", f"{hourly['temperature_2m'].min():.0f}–{hourly['temperature_2m'].max():.0f}°F")
-        c2.metric("Wind (midday)", f"{noon_wind['wind_speed_10m']:.0f} mph {wind_direction(noon_wind['wind_direction_10m'])}")
+        c2.metric("Wind (midday)", f"{midday['wind_speed_10m']:.0f} mph {wind_direction(midday['wind_direction_10m'])}")
         c3.metric("Rain chance", f"{daylight['precipitation_probability'].max():.0f}%")
         c4.metric(f"Moon ({moon_light:.0%} lit)", moon_name)
 
         c5, c6, c7, c8 = st.columns(4)
-        c5.metric("Sunrise", sunrise.strftime("%I:%M %p").lstrip("0"))
-        c6.metric("Sunset", sunset.strftime("%I:%M %p").lstrip("0"))
+        c5.metric("Sunrise", short_time(sunrise))
+        c6.metric("Sunset", short_time(sunset))
         c7.metric("Water temp", f"{water_temp:.0f}°F" if water_temp else "N/A")
         c8.metric("Waves", f"{waves:.1f} ft" if waves else "N/A")
 
@@ -94,30 +217,34 @@ with tab_conditions:
         st.subheader("Tide Chart")
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=tide_curve["time"], y=tide_curve["height"], mode="lines",
-                                 name="Tide", line=dict(width=3), fill="tozeroy"))
+                                 line=dict(width=3), fill="tozeroy"))
+        labels = [f"{kind} {height:.1f} ft<br>{short_time(time)}"
+                  for kind, height, time in zip(todays_tides["type"], todays_tides["height"], todays_tides["time"])]
         fig.add_trace(go.Scatter(x=todays_tides["time"], y=todays_tides["height"], mode="markers+text",
-                                 name="High / Low", marker=dict(size=10),
-                                 text=[f"{t} {h:.1f} ft<br>{tm.strftime('%I:%M %p').lstrip('0')}"
-                                       for t, h, tm in zip(todays_tides["type"], todays_tides["height"], todays_tides["time"])],
-                                 textposition="top center"))
+                                 marker=dict(size=10), text=labels, textposition="top center"))
         fig.update_layout(height=380, showlegend=False, yaxis_title="Height (ft above MLLW)",
                           margin=dict(l=10, r=10, t=30, b=10))
         st.plotly_chart(fig)
+        st.caption(f"Tides from NOAA: {station_label}")
 
-        table = todays_tides.copy()
-        table["Time"] = table["time"].dt.strftime("%I:%M %p").str.lstrip("0")
-        table["Height (ft)"] = table["height"].round(1)
-        st.dataframe(table[["type", "Time", "Height (ft)"]].rename(columns={"type": "Tide"}), hide_index=True)
+        table = pd.DataFrame({
+            "Tide": todays_tides["type"],
+            "Time": todays_tides["time"].apply(short_time),
+            "Height (ft)": todays_tides["height"].round(1),
+        })
+        st.dataframe(table, hide_index=True)
 
-# ---------- tackle tab ----------
-with tab_tackle:
+
+def show_tackle(target, day, spot):
+    fish = SPECIES[target]
+    month = MONTH_NAMES[day.month - 1]
     st.subheader(f"How to catch {target}")
     if day.month in fish["peak"]:
-        st.success(f"🔥 {MONTH_NAMES[day.month - 1]} is peak season for {target}.")
+        st.success(f"🔥 {month} is peak season for {target}.")
     elif day.month in fish["months"]:
-        st.info(f"{target} are around in {MONTH_NAMES[day.month - 1]}, but it's not peak season.")
+        st.info(f"{target} are around in {month}, but it's not peak season.")
     else:
-        st.warning(f"{target} usually aren't around in {MONTH_NAMES[day.month - 1]}. Tough odds.")
+        st.warning(f"{target} usually aren't around in {month}. Tough odds.")
 
     left, right = st.columns(2)
     with left:
@@ -135,18 +262,27 @@ with tab_tackle:
     st.caption(f"Size limits, bag limits, and seasons change every year. "
                f"[Check the official {spot['state']} regulations]({REGULATION_LINKS[spot['state']]}) before keeping anything.")
 
-# ---------- season tab ----------
-with tab_season:
+
+def show_season_calendar():
     st.subheader("What's around each month")
     st.caption("🔥 = peak, ✅ = around, blank = usually gone. This is when fish are in the area, not the legal season.")
     calendar = []
     for name, info in SPECIES.items():
         row = {"Species": name}
-        for i, month in enumerate(MONTH_NAMES, start=1):
-            row[month] = "🔥" if i in info["peak"] else ("✅" if i in info["months"] else "")
+        for number, month in enumerate(MONTH_NAMES, start=1):
+            row[month] = "🔥" if number in info["peak"] else ("✅" if number in info["months"] else "")
         calendar.append(row)
     st.dataframe(calendar, hide_index=True)
 
+
+# ---------- show the right screen ----------
+if st.session_state["home"] is None:
+    show_welcome()
+elif st.session_state["spot"] is None:
+    show_spot_list()
+else:
+    show_spot_details()
+
 st.divider()
-st.caption("Tides: NOAA Tides & Currents. Weather and marine data: Open-Meteo. The fishing score is a rough guide, "
-           "not a guarantee, and always check the marine forecast before heading out on the water.")
+st.caption("Tides: NOAA Tides & Currents. Weather, marine data, and location search: Open-Meteo. "
+           "The fishing score is a rough guide, not a guarantee. Always check the marine forecast before heading out.")

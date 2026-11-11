@@ -29,6 +29,8 @@ def get_tide_extremes(station, day):
         "format": "json",
     }
     data = requests.get(NOAA_URL, params=params, timeout=15).json()
+    if "predictions" not in data:
+        raise ValueError(f"No tide predictions for station {station}")
     tides = pd.DataFrame(data["predictions"])
     tides["time"] = pd.to_datetime(tides["t"])
     tides["height"] = tides["v"].astype(float)

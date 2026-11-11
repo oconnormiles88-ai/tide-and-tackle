@@ -18,7 +18,7 @@ No API keys are needed. All the data sources are free and public.
 
 ## Current Features (Implemented)
 - **Welcome page and location search:** enter a town or ZIP code (Open-Meteo Geocoding API). If the name matches more than one place, the user picks the right one
-- **Spots near you:** 24 fishing spots across Long Island, NYC, and Connecticut ranked by distance, with a drive-radius slider and a map
+- **Spots near you:** 24 hand-picked featured spots plus every public pier, jetty, breakwater, beach, boat ramp, and marked fishing spot that OpenStreetMap has within the user's drive radius, ranked by distance on a map. Filters let the user choose which kinds of spots to show, and inland lakes and ponds are filtered out by only keeping spots within 4 miles of a NOAA tide station
 - **Closest tide station:** the app finds the nearest NOAA tide station to the chosen spot automatically
 - **Trip inputs:** day picker (next 7 days), in-season filter checkbox, and target species dropdown
 - **Tide chart:** high and low tides from the NOAA Tides & Currents API, drawn as a smooth curve with labeled highs and lows, plus a tide table
@@ -32,7 +32,7 @@ No API keys are needed. All the data sources are free and public.
 ## Planned Features (Final Version)
 - Catch log saved to a database (species, size, spot, lure, and tide when caught)
 - Driving time to each spot instead of straight-line distance
-- More spots, including user-submitted spots
+- Let users submit their own spots
 - Best fishing windows for the day highlighted right on the tide chart
 - Show the user's own catch history next to the conditions so they can see what works
 - Deploy the app online with Streamlit Community Cloud
@@ -41,7 +41,7 @@ No API keys are needed. All the data sources are free and public.
 | File | What it does |
 |------|--------------|
 | `app.py` | The Streamlit screens: welcome page, spots near you, and the spot details tabs |
-| `location.py` | Location search, distance math, and finding the nearest NOAA tide station |
+| `location.py` | Location search, finding nearby spots from OpenStreetMap, distance math, and finding the nearest NOAA tide station |
 | `conditions.py` | API calls for tides and weather, the tide curve, moon phase, and the fishing score |
 | `fishing_data.py` | Spots, species info, tackle, season months, and regulation links |
 
@@ -49,5 +49,6 @@ No API keys are needed. All the data sources are free and public.
 - Tides: NOAA Tides & Currents API — https://api.tidesandcurrents.noaa.gov/api/prod/
 - Weather, marine forecast, and location search: Open-Meteo (Forecast, Marine, and Geocoding APIs) — https://open-meteo.com/
 - Tide station list: NOAA Metadata API — https://api.tidesandcurrents.noaa.gov/mdapi/prod/
+- Fishing spot locations: OpenStreetMap Overpass API — https://wiki.openstreetmap.org/wiki/Overpass_API (© OpenStreetMap contributors)
 - Charts: Plotly — https://plotly.com/python/
 - Regulations: [NY DEC](https://dec.ny.gov/things-to-do/saltwater-fishing/recreational-fishing-regulations) and [CT DEEP](https://portal.ct.gov/deep/fishing/saltwater-fishing-guide/species-regulations)

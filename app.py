@@ -10,7 +10,7 @@ import streamlit as st
 from conditions import (build_tide_curve, fishing_score, get_marine, get_tide_extremes,
                         get_weather, moon_phase, wind_direction)
 from fishing_data import MONTH_NAMES, REGULATION_LINKS, SPECIES, SPOTS
-from location import distance_miles, find_location, get_tide_stations, nearest_station
+from location import distance_miles, find_location, find_osm_spots, get_tide_stations, nearest_station
 
 st.set_page_config(page_title="Tide & Tackle", page_icon="🎣", layout="wide")
 
@@ -30,8 +30,8 @@ def change_location():
     st.session_state["spot"] = None
 
 
-def pick_spot(name):
-    st.session_state["spot"] = name
+def pick_spot(spot):
+    st.session_state["spot"] = spot
 
 
 def back_to_spots():
@@ -81,6 +81,50 @@ def show_welcome():
 
 
 # ---------- screen 2: spots near you ----------
+def build_spot_list(home, max_miles):
+    # our hand-picked spots plus everything OpenStreetMap knows about nearby, closest first
+    try:
+        stations = get_tide_stations()
+    except Exception:
+        stations = []
+
+    spots = []
+    for name, spot in SPOTS.items():
+        spots.append({"name": f"⭐ {name}", "curated": True, **spot})
+
+    try:
+        osm_spots = find_osm_spots(home["lat"], home["lon"], max_miles)
+    except Exception:
+        osm_spots = []
+        st.info("Couldn't reach OpenStreetMap right now, so only our featured spots are showing.")
+
+    seen_names = set()
+    for spot in osm_spots:
+        # skip repeats and anything sitting right on top of one of our featured spots
+        if spot["name"] in seen_names:
+            continue
+        if any(distance_miles(spot["lat"], spot["lon"], s["lat"], s["lon"]) < 0.3 for s in spots if s.get("curated")):
+            continue
+        # saltwater only: keep spots within 4 miles of a NOAA tide station (drops inland lakes and ponds)
+        station = nearest_station(spot["lat"], spot["lon"], stations, max_miles=4) if stations else None
+        if stations and station is None:
+            continue
+        spot["state"] = station["state"] if station and station.get("state") in REGULATION_LINKS else guess_state(spot)
+        seen_names.add(spot["name"])
+        spots.append({"curated": False, **spot})
+
+    for spot in spots:
+        spot["miles"] = distance_miles(home["lat"], home["lon"], spot["lat"], spot["lon"])
+    spots.sort(key=lambda s: s["miles"])
+    return spots
+
+
+def guess_state(spot):
+    # backup if NOAA doesn't say: use whatever state the closest featured spot is in
+    closest = min(SPOTS.values(), key=lambda s: distance_miles(spot["lat"], spot["lon"], s["lat"], s["lon"]))
+    return closest["state"]
+
+
 def show_spot_list():
     home = st.session_state["home"]
     st.title("🎣 Tide & Tackle")
@@ -88,32 +132,45 @@ def show_spot_list():
     top_left.subheader(f"Spots near {home['label']}")
     top_right.button("📍 Change location", on_click=change_location)
 
-    max_miles = st.slider("How far are you willing to drive? (miles)", 5, 100, 30, step=5)
+    max_miles = st.slider("How far are you willing to drive? (miles)", 5, 50, 15, step=5)
+    kinds = st.multiselect("Show me", ["⭐ Featured spots", "Piers", "Jetties & breakwaters",
+                                       "Beaches (surfcasting)", "Boat ramps", "Other fishing spots"],
+                           default=["⭐ Featured spots", "Piers", "Jetties & breakwaters",
+                                    "Beaches (surfcasting)", "Other fishing spots"])
 
-    # measure the distance from the user to every spot, closest first
-    ranked = []
-    for name, spot in SPOTS.items():
-        miles = distance_miles(home["lat"], home["lon"], spot["lat"], spot["lon"])
-        ranked.append({"name": name, "miles": miles, **spot})
-    ranked.sort(key=lambda s: s["miles"])
+    with st.spinner("Finding spots near you..."):
+        all_spots = build_spot_list(home, max_miles)
 
-    nearby = [s for s in ranked if s["miles"] <= max_miles]
+    # match each spot to the filter it falls under
+    kind_to_filter = {"Pier": "Piers", "Breakwater": "Jetties & breakwaters", "Jetty": "Jetties & breakwaters",
+                      "Beach (surfcasting)": "Beaches (surfcasting)", "Boat ramp": "Boat ramps"}
+    nearby = []
+    for spot in all_spots:
+        group = "⭐ Featured spots" if spot["curated"] else kind_to_filter.get(spot.get("kind"), "Other fishing spots")
+        if group in kinds and spot["miles"] <= max_miles:
+            nearby.append(spot)
+
     if not nearby:
-        st.info(f"No spots within {max_miles} miles, so here are the 3 closest.")
-        nearby = ranked[:3]
+        st.info(f"Nothing within {max_miles} miles with those filters, so here are the 5 closest spots.")
+        nearby = all_spots[:5]
 
-    # map with you in red and the spots in blue
-    map_points = [{"lat": home["lat"], "lon": home["lon"], "color": "#e63946", "size": 400}]
-    map_points += [{"lat": s["lat"], "lon": s["lon"], "color": "#1d70b8", "size": 250} for s in nearby]
+    # map with you in red, featured spots in gold, and the rest in blue
+    map_points = [{"lat": home["lat"], "lon": home["lon"], "color": "#e63946", "size": 350}]
+    for spot in nearby:
+        map_points.append({"lat": spot["lat"], "lon": spot["lon"],
+                           "color": "#f4a261" if spot["curated"] else "#4dabf7", "size": 200})
     st.map(pd.DataFrame(map_points), latitude="lat", longitude="lon", color="color", size="size")
-    st.caption("🔴 You  🔵 Fishing spots. Distances are straight-line miles, not driving distance.")
+    st.caption(f"🔴 You  🟠 Featured spots  🔵 Spots from OpenStreetMap · {len(nearby)} spots found. "
+               "Distances are straight-line miles, not driving distance.")
 
-    for rank, spot in enumerate(nearby, start=1):
+    for rank, spot in enumerate(nearby[:40], start=1):
         with st.container(border=True):
             info_col, button_col = st.columns([4, 1])
             info_col.markdown(f"**{rank}. {spot['name']}** ({spot['state']}) · **{spot['miles']:.1f} mi**")
             info_col.caption(spot["about"])
-            button_col.button("Fish here →", key=f"pick_{spot['name']}", on_click=pick_spot, args=(spot["name"],))
+            button_col.button("Fish here →", key=f"pick_{rank}_{spot['name']}", on_click=pick_spot, args=(spot,))
+    if len(nearby) > 40:
+        st.caption(f"Showing the 40 closest of {len(nearby)} spots. Lower the distance to narrow it down.")
 
 
 # ---------- screen 3: everything about the spot ----------
@@ -129,17 +186,18 @@ def load_tides(spot, day):
             return get_tide_extremes(station["id"], day), f"{station['name']} ({station['miles']:.1f} mi from the spot)"
         except Exception:
             pass
-    return get_tide_extremes(spot["station"], day), f"NOAA station {spot['station']}"
+    if "station" in spot:
+        return get_tide_extremes(spot["station"], day), f"NOAA station {spot['station']}"
+    raise ValueError("No tide station near this spot")
 
 
 def show_spot_details():
     home = st.session_state["home"]
-    spot_name = st.session_state["spot"]
-    spot = SPOTS[spot_name]
+    spot = st.session_state["spot"]
     miles_away = distance_miles(home["lat"], home["lon"], spot["lat"], spot["lon"])
 
     st.button("← Back to spots", on_click=back_to_spots)
-    st.title(f"🎣 {spot_name}")
+    st.title(spot["name"])
     st.caption(f"📍 {miles_away:.1f} miles from {home['label']} · {spot['about']}")
 
     # sidebar inputs for the trip
@@ -285,4 +343,5 @@ else:
 
 st.divider()
 st.caption("Tides: NOAA Tides & Currents. Weather, marine data, and location search: Open-Meteo. "
+           "Spot locations: ⭐ hand-picked plus © OpenStreetMap contributors. "
            "The fishing score is a rough guide, not a guarantee. Always check the marine forecast before heading out.")

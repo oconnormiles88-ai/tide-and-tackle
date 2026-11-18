@@ -8,7 +8,12 @@ import streamlit as st
 
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 STATIONS_URL = "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations.json"
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+# the main OpenStreetMap server gets overloaded a lot, so these are backups to try in order
+OVERPASS_SERVERS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+]
 NEARBY_STATES = {"New York", "Connecticut", "New Jersey", "Rhode Island"}
 HEADERS = {"User-Agent": "TideAndTackle/1.0 (DATA 4000 student project)"}
 
@@ -69,7 +74,7 @@ def find_osm_spots(lat, lon, radius_miles):
     );
     out center tags;
     """
-    data = requests.post(OVERPASS_URL, data={"data": query}, headers=HEADERS, timeout=40).json()
+    data = ask_overpass(query)
 
     spots = []
     for item in data.get("elements", []):
@@ -92,6 +97,22 @@ def find_osm_spots(lat, lon, radius_miles):
         spots.append({"name": f"{icon} {name}", "lat": spot_lat, "lon": spot_lon,
                       "about": f"{kind} from OpenStreetMap.", "kind": kind})
     return spots
+
+
+def ask_overpass(query):
+    # tries each server until one actually answers. busy servers send back 429/504 or an error page
+    for server in OVERPASS_SERVERS:
+        try:
+            response = requests.post(server, data={"data": query}, headers=HEADERS, timeout=30)
+            if response.status_code != 200:
+                continue
+            data = response.json()
+            # a server that ran out of time sends a "remark" with no results, so try the next one
+            if "elements" in data and not (data.get("remark") and not data["elements"]):
+                return data
+        except Exception:
+            continue
+    raise ConnectionError("Every OpenStreetMap server was busy")
 
 
 @st.cache_data(ttl=86400)

@@ -92,11 +92,17 @@ def build_spot_list(home, max_miles):
     for name, spot in SPOTS.items():
         spots.append({"name": f"⭐ {name}", "curated": True, **spot})
 
+    # only search 15, 30, or 50 miles out. moving the slider within a range reuses the saved results
+    # instead of hitting OpenStreetMap again (their servers block apps that ask too often)
+    search_radius = 15 if max_miles <= 15 else (30 if max_miles <= 30 else 50)
     try:
-        osm_spots = find_osm_spots(home["lat"], home["lon"], max_miles)
+        osm_spots = find_osm_spots(home["lat"], home["lon"], search_radius)
     except Exception:
         osm_spots = []
-        st.info("Couldn't reach OpenStreetMap right now, so only our featured spots are showing.")
+        warn_col, retry_col = st.columns([4, 1])
+        warn_col.info("OpenStreetMap's servers are busy right now, so only our ⭐ featured spots are showing. "
+                      "Wait about 30 seconds and try again.")
+        retry_col.button("🔄 Try again")
 
     seen_names = set()
     for spot in osm_spots:

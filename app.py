@@ -10,6 +10,7 @@ import streamlit as st
 from conditions import (build_tide_curve, fishing_score, get_marine, get_tide_extremes,
                         get_weather, moon_phase, wind_direction)
 from fishing_data import MONTH_NAMES, REGULATION_LINKS, SPECIES, SPOTS
+from access_sites import get_ct_access_sites, get_ny_access_sites
 from location import distance_miles, find_location, find_osm_spots, get_tide_stations, nearest_station
 
 st.set_page_config(page_title="Tide & Tackle", page_icon="🎣", layout="wide")
@@ -81,54 +82,73 @@ def show_welcome():
 
 
 # ---------- screen 2: spots near you ----------
+def too_close(spot, spots, miles=0.25):
+    # true if this spot is basically on top of one we already have (same place, different source)
+    return any(distance_miles(spot["lat"], spot["lon"], s["lat"], s["lon"]) < miles for s in spots)
+
+
 def build_spot_list(home, max_miles):
-    # our hand-picked spots plus everything OpenStreetMap knows about nearby, closest first
-    try:
-        stations = get_tide_stations()
-    except Exception:
-        stations = []
+    # featured spots + official state access sites + OpenStreetMap extras, closest first
+    spots = [{"name": f"⭐ {name}", "source": "featured", **spot} for name, spot in SPOTS.items()]
+    notes = []
 
-    spots = []
-    for name, spot in SPOTS.items():
-        spots.append({"name": f"⭐ {name}", "curated": True, **spot})
+    # official NY DEC and CT DEEP sites. one request per state, saved for a day
+    for label, loader in [("NY DEC", get_ny_access_sites), ("CT DEEP", get_ct_access_sites)]:
+        try:
+            for site in loader():
+                if not too_close(site, spots):
+                    spots.append({"source": "state", **site})
+        except Exception:
+            notes.append(label)
 
-    # only search 15, 30, or 50 miles out. moving the slider within a range reuses the saved results
-    # instead of hitting OpenStreetMap again (their servers block apps that ask too often)
+    # OpenStreetMap is a bonus. its servers are busy a lot, so if it fails we just skip it quietly
+    # (only searches 15, 30, or 50 miles out so moving the slider doesn't keep re-asking)
     search_radius = 15 if max_miles <= 15 else (30 if max_miles <= 30 else 50)
     try:
         osm_spots = find_osm_spots(home["lat"], home["lon"], search_radius)
+        stations = get_tide_stations()
     except Exception:
-        osm_spots = []
-        warn_col, retry_col = st.columns([4, 1])
-        warn_col.info("OpenStreetMap's servers are busy right now, so only our ⭐ featured spots are showing. "
-                      "Wait about 30 seconds and try again.")
-        retry_col.button("🔄 Try again")
+        osm_spots, stations = [], []
+        notes.append("OpenStreetMap")
 
-    seen_names = set()
+    seen_names = {s["name"] for s in spots}
     for spot in osm_spots:
-        # skip repeats and anything sitting right on top of one of our featured spots
-        if spot["name"] in seen_names:
-            continue
-        if any(distance_miles(spot["lat"], spot["lon"], s["lat"], s["lon"]) < 0.3 for s in spots if s.get("curated")):
+        if spot["name"] in seen_names or too_close(spot, spots):
             continue
         # saltwater only: keep spots within 4 miles of a NOAA tide station (drops inland lakes and ponds)
-        station = nearest_station(spot["lat"], spot["lon"], stations, max_miles=4) if stations else None
-        if stations and station is None:
+        station = nearest_station(spot["lat"], spot["lon"], stations, max_miles=4)
+        if station is None:
             continue
-        spot["state"] = station["state"] if station and station.get("state") in REGULATION_LINKS else guess_state(spot)
+        spot["state"] = station["state"] if station.get("state") in REGULATION_LINKS else guess_state(spot)
         seen_names.add(spot["name"])
-        spots.append({"curated": False, **spot})
+        spots.append({"source": "osm", **spot})
 
     for spot in spots:
         spot["miles"] = distance_miles(home["lat"], home["lon"], spot["lat"], spot["lon"])
     spots.sort(key=lambda s: s["miles"])
-    return spots
+    return spots, notes
 
 
 def guess_state(spot):
     # backup if NOAA doesn't say: use whatever state the closest featured spot is in
     closest = min(SPOTS.values(), key=lambda s: distance_miles(spot["lat"], spot["lon"], s["lat"], s["lon"]))
     return closest["state"]
+
+
+# which filter each spot falls under, and what color it gets on the map
+FILTERS = ["⭐ Featured spots", "🏛️ State access sites", "Piers", "Jetties & breakwaters",
+           "Beaches (surfcasting)", "Boat ramps", "Other fishing spots"]
+OSM_KIND_TO_FILTER = {"Pier": "Piers", "Breakwater": "Jetties & breakwaters", "Jetty": "Jetties & breakwaters",
+                      "Beach (surfcasting)": "Beaches (surfcasting)", "Boat ramp": "Boat ramps"}
+MAP_COLORS = {"featured": "#f4a261", "state": "#2a9d8f", "osm": "#4dabf7"}
+
+
+def filter_group(spot):
+    if spot["source"] == "featured":
+        return "⭐ Featured spots"
+    if spot["source"] == "state":
+        return "🏛️ State access sites"
+    return OSM_KIND_TO_FILTER.get(spot.get("kind"), "Other fishing spots")
 
 
 def show_spot_list():
@@ -139,35 +159,25 @@ def show_spot_list():
     top_right.button("📍 Change location", on_click=change_location)
 
     max_miles = st.slider("How far are you willing to drive? (miles)", 5, 50, 15, step=5)
-    kinds = st.multiselect("Show me", ["⭐ Featured spots", "Piers", "Jetties & breakwaters",
-                                       "Beaches (surfcasting)", "Boat ramps", "Other fishing spots"],
-                           default=["⭐ Featured spots", "Piers", "Jetties & breakwaters",
-                                    "Beaches (surfcasting)", "Other fishing spots"])
+    kinds = st.multiselect("Show me", FILTERS, default=[f for f in FILTERS if f != "Boat ramps"])
 
     with st.spinner("Finding spots near you..."):
-        all_spots = build_spot_list(home, max_miles)
+        all_spots, missing = build_spot_list(home, max_miles)
 
-    # match each spot to the filter it falls under
-    kind_to_filter = {"Pier": "Piers", "Breakwater": "Jetties & breakwaters", "Jetty": "Jetties & breakwaters",
-                      "Beach (surfcasting)": "Beaches (surfcasting)", "Boat ramp": "Boat ramps"}
-    nearby = []
-    for spot in all_spots:
-        group = "⭐ Featured spots" if spot["curated"] else kind_to_filter.get(spot.get("kind"), "Other fishing spots")
-        if group in kinds and spot["miles"] <= max_miles:
-            nearby.append(spot)
-
+    nearby = [s for s in all_spots if filter_group(s) in kinds and s["miles"] <= max_miles]
     if not nearby:
         st.info(f"Nothing within {max_miles} miles with those filters, so here are the 5 closest spots.")
         nearby = all_spots[:5]
 
-    # map with you in red, featured spots in gold, and the rest in blue
+    # map with you in red, then each source in its own color
     map_points = [{"lat": home["lat"], "lon": home["lon"], "color": "#e63946", "size": 350}]
     for spot in nearby:
-        map_points.append({"lat": spot["lat"], "lon": spot["lon"],
-                           "color": "#f4a261" if spot["curated"] else "#4dabf7", "size": 200})
+        map_points.append({"lat": spot["lat"], "lon": spot["lon"], "color": MAP_COLORS[spot["source"]], "size": 200})
     st.map(pd.DataFrame(map_points), latitude="lat", longitude="lon", color="color", size="size")
-    st.caption(f"🔴 You  🟠 Featured spots  🔵 Spots from OpenStreetMap · {len(nearby)} spots found. "
+    st.caption(f"🔴 You  🟠 Featured  🟢 Official state access sites  🔵 OpenStreetMap · {len(nearby)} spots found. "
                "Distances are straight-line miles, not driving distance.")
+    if missing:
+        st.caption(f"Couldn't load {', '.join(missing)} this time, so those spots are left out.")
 
     for rank, spot in enumerate(nearby[:40], start=1):
         with st.container(border=True):
@@ -183,7 +193,10 @@ def show_spot_list():
 def load_tides(spot, day):
     # use the closest NOAA tide station, and fall back to the main station if that doesn't work
     try:
-        station = nearest_station(spot["lat"], spot["lon"], get_tide_stations())
+        stations = get_tide_stations()
+        # closest station within 12 miles, or if there isn't one, the closest within 40
+        station = (nearest_station(spot["lat"], spot["lon"], stations)
+                   or nearest_station(spot["lat"], spot["lon"], stations, max_miles=40))
     except Exception:
         station = None
 
@@ -349,5 +362,5 @@ else:
 
 st.divider()
 st.caption("Tides: NOAA Tides & Currents. Weather, marine data, and location search: Open-Meteo. "
-           "Spot locations: ⭐ hand-picked plus © OpenStreetMap contributors. "
+           "Spot locations: ⭐ hand-picked, 🏛️ NY DEC and CT DEEP access sites, and © OpenStreetMap contributors. "
            "The fishing score is a rough guide, not a guarantee. Always check the marine forecast before heading out.")
